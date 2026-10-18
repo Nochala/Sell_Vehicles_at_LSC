@@ -16,6 +16,7 @@
 - Installed upgrades affect vehicle value (Configurable via `.ini`)
 - Optional vehicle damage penalty (Configurable via `.ini`)
 - Optional vehicle sell cooldown (Configurable via `.ini`)
+- Optional restrictions for protagonist personal vehicles (Configurable via `.ini`)
 - Optional startup notification (Configurable via `.ini`)
 
 ### INSTALLATION 
