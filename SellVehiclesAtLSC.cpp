@@ -1,5 +1,3 @@
-// This mod made me rip my hair out...
-
 #include <windows.h>
 #include <cstdint>
 #include <cstdio>
@@ -84,6 +82,8 @@ static ULONGLONG g_shopSessionStartedAt = 0;
 static ULONGLONG g_nextScriptPollAt = 0;
 static ULONGLONG g_nextSnapshotAt = 0;
 static ULONGLONG g_nextPhase2ProgramCheckAt = 0;
+static ULONGLONG g_nextCarmodProgramCheckAt = 0;
+static ULONGLONG g_nextCarmodHealthCheckAt = 0;
 static SHORT g_lastF10State = 0;
 static bool g_rootMarkerSet = false;
 static int g_inferredMenuDepth = -1;
@@ -483,6 +483,9 @@ static bool IsPlayerNearStockLsc(Vehicle* currentVehicle)
 static void RestoreStockLscPatches(
     const char* reason);
 static void EndCarmodShopSession();
+static bool ShouldExposeSellForCurrentVehicle(
+    bool forceRefresh = false,
+    Vehicle observedVehicle = 0);
 static void UpdateCharacterVehicleSellGateForApproach(Vehicle vehicle);
 
 static void UpdateStockLscScope(
@@ -512,7 +515,13 @@ static void UpdateStockLscScope(
 
     g_stockLscScopeActive =
         nearStockLsc;
+
+    if (g_stockLscScopeActive && currentVehicle)
+        ShouldExposeSellForCurrentVehicle(true, currentVehicle);
+
     g_nextPhase2ProgramCheckAt = 0;
+    g_nextCarmodProgramCheckAt = 0;
+    g_nextCarmodHealthCheckAt = 0;
     g_nextScriptPollAt = 0;
     g_nextPhase3ControlUpdateAt = 0;
 
@@ -694,6 +703,14 @@ static ScrThreadArrayRaw* g_threadArray = nullptr;
 static Phase2ScrProgram* g_phase2ObservedProgram = nullptr;
 static Phase2ScrProgram* g_phase2AttemptedProgram = nullptr;
 static Phase2ScrProgram* g_phase2PatchedProgram = nullptr;
+static unsigned char** g_cachedCarmodCodeBlocks = nullptr;
+static int64_t* g_cachedCarmodNativeTable = nullptr;
+static int g_cachedCarmodCodeSize = 0;
+static int g_cachedCarmodNativeCount = 0;
+static bool g_carmodProgramReloadPending = false;
+static int g_carmodProgramReloadAttempts = 0;
+static Phase2ScrProgram* g_carmodProgramReloadTarget = nullptr;
+static ULONGLONG g_carmodProgramReloadRetryAt = 0;
 static uint32_t g_phase2PatchPosition = 0;
 static bool g_phase2PatchApplied = false;
 static bool g_phase2VisibilityBypassActive = false;
@@ -2160,21 +2177,26 @@ static bool SetCharacterSellVisibility(bool enabled)
     return true;
 }
 
-static bool ShouldExposeSellForCurrentVehicle()
+static bool ShouldExposeSellForCurrentVehicle(
+    bool forceRefresh,
+    Vehicle observedVehicle)
 {
     if (!g_stockLscScopeActive || g_lastNetworkGame)
         return true;
 
     const Ped ped = PLAYER::PLAYER_PED_ID();
-    const Vehicle vehicle = ped && PED::IS_PED_IN_ANY_VEHICLE(ped, false)
-        ? PED::GET_VEHICLE_PED_IS_IN(ped, false)
-        : 0;
+    const Vehicle vehicle = observedVehicle
+        ? observedVehicle
+        : ped && PED::IS_PED_IN_ANY_VEHICLE(ped, false)
+            ? PED::GET_VEHICLE_PED_IS_IN(ped, false)
+            : 0;
 
     if (!vehicle && g_carmodShopActive && g_characterRestrictionInitialized)
         return true;
 
     if (!g_characterRestrictionInitialized
-        || g_characterRestrictionVehicle != vehicle)
+        || g_characterRestrictionVehicle != vehicle
+        || (forceRefresh && vehicle != 0))
     {
         g_characterRestrictionVehicle = vehicle;
         g_characterRestrictionInitialized = true;
@@ -9627,6 +9649,55 @@ static bool InstallStartupNativeHooks()
     return true;
 }
 
+static bool CompleteStructuralCacheInitialization(int attempt)
+{
+    if (!InstallStartupNativeHooks())
+    {
+        g_structuralCacheReady = false;
+        Logf(
+            "[Startup] native hook installation failed; sell patches disabled");
+        return false;
+    }
+    if (!ReactivateCachedStockLscPatches(
+        g_phase2PatchedProgram))
+    {
+        RestoreStockLscPatches(
+            "startup patch page preparation failed");
+        g_structuralCacheReady = false;
+        Logf(
+            "[Startup] VM patch page preparation failed; sell patches disabled");
+        return false;
+    }
+    RestoreStockLscPatches(
+        "startup VM patch page preparation");
+    if (g_phase2PatchApplied
+        || g_highValueSellPatchApplied
+        || g_sellOwnershipPatchApplied)
+    {
+        g_structuralCacheReady = false;
+        Logf(
+            "[Startup] VM patch restore failed; sell patches disabled");
+        return false;
+    }
+    Logf(
+        "[Startup] LSC VM patch pages prepared; original instructions restored");
+    g_startupStructuralInitializationComplete =
+        true;
+    g_cachedCarmodCodeBlocks =
+        g_phase2PatchedProgram->codeBlocks;
+    g_cachedCarmodNativeTable =
+        g_phase2PatchedProgram->nativeOffset;
+    g_cachedCarmodCodeSize =
+        g_phase2PatchedProgram->codeSize;
+    g_cachedCarmodNativeCount =
+        g_phase2PatchedProgram->nativeCount;
+    Logf(
+        "[Startup] structural initialization complete attempt=%d program=%p; runtime vicinity path is cache-only",
+        attempt,
+        g_phase2PatchedProgram);
+    return true;
+}
+
 static bool InitializeStructuralCacheAtStartup()
 {
     if (g_structuralCacheReady
@@ -9690,50 +9761,7 @@ static bool InitializeStructuralCacheAtStartup()
 
         if (g_structuralCacheReady)
         {
-            if (!InstallStartupNativeHooks())
-            {
-                g_structuralCacheReady = false;
-                Logf(
-                    "[Startup] native hook installation failed; sell patches disabled");
-                return false;
-            }
-
-            if (!ReactivateCachedStockLscPatches(
-                g_phase2PatchedProgram))
-            {
-                RestoreStockLscPatches(
-                    "startup patch page preparation failed");
-                g_structuralCacheReady = false;
-                Logf(
-                    "[Startup] VM patch page preparation failed; sell patches disabled");
-                return false;
-            }
-
-            RestoreStockLscPatches(
-                "startup VM patch page preparation");
-
-            if (g_phase2PatchApplied
-                || g_highValueSellPatchApplied
-                || g_sellOwnershipPatchApplied)
-            {
-                g_structuralCacheReady = false;
-                Logf(
-                    "[Startup] VM patch restore failed; sell patches disabled");
-                return false;
-            }
-
-            Logf(
-                "[Startup] LSC VM patch pages prepared; original instructions restored");
-
-            g_startupStructuralInitializationComplete =
-                true;
-
-            Logf(
-                "[Startup] structural initialization complete attempt=%d program=%p; runtime vicinity path is cache-only",
-                attempt,
-                g_phase2PatchedProgram);
-
-            return true;
+            return CompleteStructuralCacheInitialization(attempt);
         }
 
         Logf(
@@ -9748,6 +9776,381 @@ static bool InitializeStructuralCacheAtStartup()
         kStartupStructuralAttempts);
 
     return false;
+}
+
+static void UpdateNetworkState();
+
+static bool IsCachedCarmodProgramCurrent(
+    Phase2ScrProgram* program)
+{
+    return g_startupStructuralInitializationComplete
+        && program
+        && program == g_phase2PatchedProgram
+        && IsReadableMemory(program, sizeof(*program))
+        && static_cast<uint32_t>(program->nameHash) == kCarmodShopHash
+        && program->codeBlocks == g_cachedCarmodCodeBlocks
+        && program->nativeOffset == g_cachedCarmodNativeTable
+        && program->codeSize == g_cachedCarmodCodeSize
+        && program->nativeCount == g_cachedCarmodNativeCount;
+}
+
+static Phase3NativeHandler GetCarmodNativeHandler(
+    Phase2ScrProgram* program,
+    uint16_t nativeIndex)
+{
+    if (!program
+        || !IsReadableMemory(program, sizeof(*program))
+        || nativeIndex >= program->nativeCount
+        || program->nativeCount <= 0
+        || program->nativeCount > 4096
+        || !program->nativeOffset)
+    {
+        return nullptr;
+    }
+
+    Phase3NativeHandler* handlers =
+        reinterpret_cast<Phase3NativeHandler*>(program->nativeOffset);
+
+    if (!IsReadableMemory(
+        handlers,
+        sizeof(Phase3NativeHandler)
+        * static_cast<size_t>(program->nativeCount)))
+    {
+        return nullptr;
+    }
+
+    return handlers[nativeIndex];
+}
+
+static bool CheckCachedVmPatch(
+    Phase2ScrProgram* program,
+    uint32_t position,
+    const unsigned char original[4],
+    const unsigned char expected[4],
+    bool& needsReactivation)
+{
+    unsigned char* address =
+        ScriptCodePointer(program, position);
+
+    if (!address || !IsReadableMemory(address, 4))
+        return false;
+
+    if (std::memcmp(address, expected, 4) == 0)
+        return true;
+
+    if (std::memcmp(address, original, 4) != 0)
+        return false;
+
+    needsReactivation = true;
+    return true;
+}
+
+static void ReapplyCachedVmPatchesIfLost(
+    Phase2ScrProgram* program)
+{
+    if (!g_stockLscScopeActive
+        || !g_phase2PatchApplied
+        || !g_highValueSellPatchApplied
+        || !g_sellOwnershipPatchApplied)
+    {
+        return;
+    }
+
+    bool needsReactivation = false;
+    const unsigned char* visibilityExpected =
+        g_phase2VisibilityBypassActive
+        ? g_phase2VisibilityPatch
+        : g_phase2OriginalCall;
+
+    if (!CheckCachedVmPatch(
+        program,
+        g_phase2PatchPosition,
+        g_phase2OriginalCall,
+        visibilityExpected,
+        needsReactivation)
+        || !CheckCachedVmPatch(
+            program,
+            g_highValueSellPatchPosition,
+            g_highValueSellOriginal,
+            g_highValueSellPatch,
+            needsReactivation))
+    {
+        return;
+    }
+
+    const unsigned char ownershipPatch[4] =
+    {
+        kVmDrop, kVmPushConst1, kVmNop, kVmNop
+    };
+
+    for (size_t i = 0;
+        i < g_sellOwnershipPatchBackups.size();
+        ++i)
+    {
+        const VmPatchBackup& backup =
+            g_sellOwnershipPatchBackups[i];
+
+        if (!CheckCachedVmPatch(
+            program,
+            backup.position,
+            backup.original,
+            ownershipPatch,
+            needsReactivation))
+        {
+            return;
+        }
+    }
+
+    if (!needsReactivation)
+        return;
+
+    g_phase2PatchApplied = false;
+    g_highValueSellPatchApplied = false;
+    g_sellOwnershipPatchApplied = false;
+
+    if (ReactivateCachedStockLscPatches(program))
+        Logf("[Lifecycle] restored cached LSC VM patches after script reload");
+    else
+        Logf("[Lifecycle] failed to restore cached LSC VM patches");
+}
+
+static void ResetCarmodProgramCache()
+{
+    g_carmodShopActive = false;
+    g_rootMarkerSet = false;
+    g_inferredMenuDepth = -1;
+    g_lastVehicleSnapshot = VehicleSnapshot{};
+
+    g_structuralCacheReady = false;
+    g_startupStructuralInitializationComplete = false;
+    g_startupCarmodProgramPinned = false;
+    g_cachedCarmodCodeBlocks = nullptr;
+    g_cachedCarmodNativeTable = nullptr;
+    g_cachedCarmodCodeSize = 0;
+    g_cachedCarmodNativeCount = 0;
+    g_phase2ObservedProgram = nullptr;
+    g_phase2AttemptedProgram = nullptr;
+    g_phase2PatchedProgram = nullptr;
+    g_phase2PatchPosition = 0;
+    g_phase2PatchApplied = false;
+    g_phase2VisibilityBypassActive = false;
+    g_phase2NetworkGameNativeIndex = 0xFFFF;
+    g_phase3AnalyzedProgram = nullptr;
+    g_phase3FunctionCatalog.clear();
+    g_phase3SellHandler = VmFunctionRange{};
+    g_phase3SellHandlerResolved = false;
+    g_highValueSellPatchedProgram = nullptr;
+    g_highValueSellPatchPosition = 0;
+    g_highValueSellPatchApplied = false;
+    g_sellOwnershipPatchedProgram = nullptr;
+    g_sellOwnershipPatchPositions.clear();
+    g_sellOwnershipPatchBackups.clear();
+    g_sellOwnershipPatchApplied = false;
+    g_phase3SellEligibilityFunction = VmFunctionRange{};
+    g_phase3PlayerOwnedHelper = VmFunctionRange{};
+    g_phase3SellPricePath = Phase3SellPricePath{};
+    g_phase3SellCooldownPath = Phase3SellCooldownPath{};
+    g_phase3SellControlPath = Phase3SellControlPath{};
+    g_phase3SellStagePath = Phase3SellStagePath{};
+    g_phase3SellDisplayPriceHook = Phase3SellDisplayPriceHook{};
+    g_phase3SellCooldownHook = Phase3SellCooldownHook{};
+    g_phase3PriceThreadInfo = Phase2ThreadInfo{};
+    g_phase3PriceThreadCached = false;
+    g_nextPhase3PriceUpdateAt = 0;
+    g_nextPhase3ThreadLookupAt = 0;
+    g_nextPhase2ProgramCheckAt = 0;
+    g_nextScriptPollAt = 0;
+    g_characterRestrictionInitialized = false;
+    g_characterRestrictionVehicle = 0;
+    g_characterVehicleRestricted = false;
+    g_characterShopRestricted = false;
+    g_characterSellMessageShown = false;
+    g_phase3CooldownGateEventPending = false;
+    g_phase3DisplayPriceEventPending = false;
+    g_phase3SellContextActive = false;
+    g_phase3SellControlState = -1;
+    g_phase3CurrentMenuState = -1;
+    g_phase3SellStageActive = false;
+    ResetPhase3PreparedSellPrice();
+    ResetPhase3NativeProbeState();
+    for (size_t i = 0; i < kScriptProbeCount; ++i)
+        g_scriptProbes[i].initialized = false;
+    g_carmodProgramReloadPending = true;
+    g_carmodProgramReloadAttempts = 0;
+    g_carmodProgramReloadTarget = nullptr;
+    g_carmodProgramReloadRetryAt = 0;
+    g_nextCarmodHealthCheckAt = 0;
+    g_postSaleCooldownNoticePending = false;
+    SellCompletion::Reset();
+}
+
+void ShutdownSellVehiclesAtLSC();
+
+static void PollCarmodProgramLifecycle(ULONGLONG now)
+{
+    if (!g_stockLscScopeActive
+        || now < g_nextCarmodProgramCheckAt
+        || !g_phase2ProgramResolverReady)
+    {
+        return;
+    }
+
+    g_nextCarmodProgramCheckAt = now + 5000ULL;
+
+    UpdateNetworkState();
+
+    if (g_lastNetworkGame)
+        return;
+
+    Phase2ScrProgram* program =
+        FindPhase2Program(kCarmodShopHash);
+
+    if (g_startupStructuralInitializationComplete)
+    {
+        const bool sameProgram =
+            IsCachedCarmodProgramCurrent(program);
+
+        if (!sameProgram || !g_structuralCacheReady)
+        {
+            if (sameProgram)
+                ShutdownSellVehiclesAtLSC();
+
+            Logf(
+                "[Lifecycle] carmod_shop program or cache changed old=%p new=%p; rebuilding hooks",
+                g_phase2PatchedProgram,
+                program);
+            ResetCarmodProgramCache();
+        }
+        else
+        {
+            Phase3NativeHandler displayHandler =
+                GetCarmodNativeHandler(
+                    program,
+                    g_phase3SellDisplayPriceHook.nativeIndex);
+            Phase3NativeHandler cooldownHandler =
+                GetCarmodNativeHandler(
+                    program,
+                    g_phase3SellCooldownHook.nativeIndex);
+
+            if (displayHandler && cooldownHandler)
+            {
+                if (displayHandler != &Phase3SellDisplayPriceRegisterHook)
+                {
+                    g_phase3SellDisplayPriceHook.installed = false;
+                    if (!InstallPhase3SellDisplayPriceHook(program))
+                        Logf("[Lifecycle] display-price hook reinstallation failed");
+                }
+
+                if (cooldownHandler != &Phase3SellCooldownClockHook)
+                {
+                    g_phase3SellCooldownHook.installed = false;
+                    if (!InstallPhase3SellCooldownHook(program))
+                        Logf("[Lifecycle] cooldown hook reinstallation failed");
+                }
+            }
+
+            g_nextCarmodProgramCheckAt = ~0ULL;
+            return;
+        }
+    }
+
+    if (!g_carmodProgramReloadPending)
+        return;
+
+    if (!program)
+    {
+        if (g_carmodProgramReloadTarget)
+            ResetCarmodProgramCache();
+
+        if (now >= g_carmodProgramReloadRetryAt)
+        {
+            RequestScriptProgramByHash(kCarmodShopHash);
+            g_carmodProgramReloadRetryAt = now + 10000ULL;
+        }
+        return;
+    }
+
+    if (g_carmodProgramReloadTarget
+        && program != g_carmodProgramReloadTarget)
+    {
+        ResetCarmodProgramCache();
+    }
+
+    if (program != g_carmodProgramReloadTarget)
+    {
+        g_carmodProgramReloadTarget = program;
+        g_carmodProgramReloadAttempts = 0;
+        g_carmodProgramReloadRetryAt = 0;
+    }
+
+    if (g_carmodProgramReloadAttempts >= 3
+        || now < g_carmodProgramReloadRetryAt)
+    {
+        return;
+    }
+
+    if (!HasScriptLoadedByHash(kCarmodShopHash))
+    {
+        RequestScriptProgramByHash(kCarmodShopHash);
+        return;
+    }
+
+    ++g_carmodProgramReloadAttempts;
+    PrepareStructuralCache();
+
+    if (g_structuralCacheReady
+        && CompleteStructuralCacheInitialization(g_carmodProgramReloadAttempts))
+    {
+        g_carmodProgramReloadPending = false;
+        g_carmodProgramReloadAttempts = 0;
+        g_nextPhase2ProgramCheckAt = 0;
+        g_nextCarmodProgramCheckAt = ~0ULL;
+        Logf("[Lifecycle] carmod_shop cache and hooks restored after script reload");
+    }
+    else
+    {
+        ShutdownSellVehiclesAtLSC();
+        const int attempts = g_carmodProgramReloadAttempts;
+        ResetCarmodProgramCache();
+        g_carmodProgramReloadTarget = program;
+        g_carmodProgramReloadAttempts = attempts;
+        g_carmodProgramReloadRetryAt = GetTickCount64() + 5000ULL;
+        Logf(
+            "[Lifecycle] carmod_shop reinitialization attempt=%d failed",
+            attempts);
+    }
+}
+
+static void CheckCarmodRuntimeHealth(ULONGLONG now)
+{
+    if (!g_stockLscScopeActive
+        || g_lastNetworkGame
+        || now < g_nextCarmodHealthCheckAt
+        || !g_startupStructuralInitializationComplete)
+    {
+        return;
+    }
+
+    g_nextCarmodHealthCheckAt = now + 5000ULL;
+
+    Phase2ScrProgram* program = g_phase2PatchedProgram;
+
+    if (!g_structuralCacheReady
+        || !IsCachedCarmodProgramCurrent(program)
+        || GetCarmodNativeHandler(
+            program,
+            g_phase3SellDisplayPriceHook.nativeIndex)
+        != &Phase3SellDisplayPriceRegisterHook
+        || GetCarmodNativeHandler(
+            program,
+            g_phase3SellCooldownHook.nativeIndex)
+        != &Phase3SellCooldownClockHook)
+    {
+        g_nextCarmodProgramCheckAt = 0;
+        return;
+    }
+
+    ReapplyCachedVmPatchesIfLost(program);
 }
 
 static int GetRunningScriptCountByHash(uint32_t scriptHash)
@@ -10075,6 +10478,7 @@ static void UpdateNetworkState()
 static void BeginCarmodShopSession()
 {
     g_characterSellMessageShown = false;
+    ShouldExposeSellForCurrentVehicle(true);
     UpdateCharacterVehicleSellGate();
     g_characterShopRestricted = g_characterVehicleRestricted;
     ++g_shopSessionId;
@@ -10220,6 +10624,12 @@ static void PollScriptStates()
 
     if (carmodShopNowActive != g_carmodShopActive)
     {
+        if (carmodShopNowActive)
+        {
+            g_nextCarmodProgramCheckAt = 0;
+            PollCarmodProgramLifecycle(GetTickCount64());
+        }
+
         g_carmodShopActive = carmodShopNowActive;
 
         if (g_carmodShopActive)
@@ -10408,19 +10818,28 @@ static void LogStartupState()
 
 void ShutdownSellVehiclesAtLSC()
 {
-    if (g_phase2PatchedProgram
-        && IsReadableMemory(
-            g_phase2PatchedProgram,
-            sizeof(*g_phase2PatchedProgram)))
+    Phase2ScrProgram* program =
+        FindPhase2Program(kCarmodShopHash);
+
+    if (!IsCachedCarmodProgramCurrent(program)
+        && (!program
+            || program != g_phase2PatchedProgram
+            || g_startupStructuralInitializationComplete
+            || !ValidateProgramCode(program)))
     {
-        RestoreStockLscPatches("script unload");
+        return;
     }
 
+    RestoreStockLscPatches("script unload");
+
     if (g_phase3SellCooldownHook.installed
-        && g_phase3SellCooldownHook.program
         && g_phase3SellCooldownHook.original
+        && GetCarmodNativeHandler(
+            program,
+            g_phase3SellCooldownHook.nativeIndex)
+        == &Phase3SellCooldownClockHook
         && WritePhase3NativeHandlerSlot(
-            g_phase3SellCooldownHook.program,
+            program,
             g_phase3SellCooldownHook.nativeIndex,
             g_phase3SellCooldownHook.original))
     {
@@ -10428,10 +10847,13 @@ void ShutdownSellVehiclesAtLSC()
     }
 
     if (g_phase3SellDisplayPriceHook.installed
-        && g_phase3SellDisplayPriceHook.program
         && g_phase3SellDisplayPriceHook.original
+        && GetCarmodNativeHandler(
+            program,
+            g_phase3SellDisplayPriceHook.nativeIndex)
+        == &Phase3SellDisplayPriceRegisterHook
         && WritePhase3NativeHandlerSlot(
-            g_phase3SellDisplayPriceHook.program,
+            program,
             g_phase3SellDisplayPriceHook.nativeIndex,
             g_phase3SellDisplayPriceHook.original))
     {
@@ -10505,6 +10927,8 @@ void ScriptMain()
         }
 
         UpdateStockLscScope(now);
+        CheckCarmodRuntimeHealth(now);
+        PollCarmodProgramLifecycle(now);
 
         if (g_stockLscScopeActive)
         {
